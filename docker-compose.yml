@@ -1,0 +1,132 @@
+version: '3.8'
+
+services:
+  # ── MongoDB ──────────────────────────────────────────────────
+  mongodb:
+    image: mongo:7
+    container_name: proxy-mongodb
+    restart: unless-stopped
+    ports:
+      - '27017:27017'
+    volumes:
+      - mongodb_data:/data/db
+    environment:
+      - MONGO_INITDB_DATABASE=proxy_network
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh --quiet
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: proxy-redis
+    restart: unless-stopped
+    ports:
+      - '6379:6379'
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── API Server ───────────────────────────────────────────────
+  api-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: proxy-api-server
+    restart: unless-stopped
+    ports:
+      - '3000:3000'
+    environment:
+      - NODE_ENV=production
+      - API_PORT=3000
+      - MONGODB_URI=mongodb://mongodb:27017/proxy_network
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: node src/server.js
+    healthcheck:
+      test: ['CMD', 'curl', '-f', 'http://localhost:3000/health']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── Device Manager ──────────────────────────────────────────
+  device-manager:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: proxy-device-manager
+    restart: unless-stopped
+    ports:
+      - '8081:8081'
+    environment:
+      - NODE_ENV=production
+      - DEVICE_MANAGER_PORT=8081
+      - MONGODB_URI=mongodb://mongodb:27017/proxy_network
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: node device-manager/server.js
+
+  # ── Proxy Gateway ───────────────────────────────────────────
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: proxy-gateway
+    restart: unless-stopped
+    ports:
+      - '8080:8080'
+      - '1080:1080'
+    environment:
+      - NODE_ENV=production
+      - HTTP_PROXY_PORT=8080
+      - SOCKS5_PORT=1080
+      - MONGODB_URI=mongodb://mongodb:27017/proxy_network
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - DEVICE_MANAGER_URL=http://device-manager:8081
+    depends_on:
+      - device-manager
+      - api-server
+    command: node gateway/index.js
+
+  # ── Billing Worker ──────────────────────────────────────────
+  billing-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: proxy-billing-worker
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - MONGODB_URI=mongodb://mongodb:27017/proxy_network
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: node billing-worker/index.js
+
+volumes:
+  mongodb_data:
+    driver: local
+  redis_data:
+    driver: local

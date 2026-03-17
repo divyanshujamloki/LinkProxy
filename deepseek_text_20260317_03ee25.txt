@@ -1,0 +1,385 @@
+Backend Architecture for a Residential Proxy Network (Honeygain-like System)
+============================================================================
+
+1. High-Level Architecture
+---------------------------
+The system is composed of several loosely coupled services that communicate via REST APIs, WebSocket, and message queues. The primary goal is to allow registered users to share their residential IP addresses by running a client application, while business clients (or any paying customers) can route their HTTP/HTTPS/SOCKS5 traffic through these devices. Bandwidth usage is metered, and users earn credits accordingly.
+
+1.1 System Components
+| Component             | Description                                                                                                 |
+|-----------------------|-------------------------------------------------------------------------------------------------------------|
+| API Server            | Handles user registration, authentication, device management, admin functions, and serves the frontend.     |
+| Device Manager        | Maintains persistent WebSocket connections with user devices; tracks device status, IP, geolocation, load. |
+| Proxy Gateway         | Accepts incoming proxy requests from clients, selects an appropriate device, and tunnels traffic through it.|
+| Billing Service       | Aggregates bandwidth logs, calculates earnings, manages user wallets, and processes payouts.                |
+| Real-time Layer       | WebSocket servers (part of Device Manager) for bidirectional communication with devices.                    |
+| Message Queue         | (Optional) For decoupling metering and billing from the critical path.                                      |
+| Redis                 | Used for shared session store, device registry, and pub/sub for real-time events.                           |
+
+1.2 Interaction Diagram (Text-based)
+[User Device] <-- WebSocket --> [Device Manager] <---> [Redis] (device registry)
+       ^                          |
+       | (tunnel)                 | (device assignment)
+       v                          v
+[Proxy Client] --> [Proxy Gateway] ---> [Billing Service] ---> [MongoDB]
+                      |                (logging)
+                      +---> [Optional Queue] ---> [Billing Worker]
+
+Flow:
+1. User registers via API Server and downloads the client app.
+2. Client app connects to Device Manager via WebSocket, authenticates using a device token, and registers its capabilities (IP, location, etc.).
+3. Device Manager stores device info in Redis (for fast lookup) and MongoDB.
+4. A business client sends a proxy request (HTTP CONNECT or SOCKS5) to the Proxy Gateway.
+5. Gateway authenticates the client (API key) and selects a suitable device from Redis based on geo, availability, etc.
+6. Gateway instructs the Device Manager (or directly communicates with the device via its WebSocket) to open a tunnel.
+7. Device opens a connection to the target internet server and relays data between Gateway and target.
+8. Gateway meters bytes transferred and sends usage data to Billing Service (or queues it).
+9. Billing Service aggregates usage, updates user wallet, and stores transaction logs.
+
+2. Backend Services Design
+---------------------------
+2.1 Auth Service
+- Responsibilities: User registration, login, JWT issuance, API key management for business clients.
+- Strategy: Use JWT (short-lived) for API authentication. Refresh tokens stored in Redis. For device authentication, issue long-lived device tokens (stored hashed in DB) and use them during WebSocket handshake.
+- Endpoints: /auth/register, /auth/login, /auth/refresh, /auth/logout.
+
+2.2 Device Management Service
+- Responsibilities:
+  - Handle WebSocket connections from user devices.
+  - Authenticate devices using device tokens.
+  - Store device metadata (IP, geolocation, version, status) in Redis and MongoDB.
+  - Send heartbeats to detect disconnections.
+  - Provide an internal API for Proxy Gateway to query device info and request tunnel creation.
+- Implementation: Node.js with Socket.io or raw WebSocket (ws). Each connection is stored in a map with device ID. Redis pub/sub can be used to broadcast messages to gateway instances.
+
+2.3 Proxy Routing Service
+- Responsibilities:
+  - Accept proxy protocol requests (HTTP, HTTPS CONNECT, SOCKS5).
+  - Authenticate business clients (API key or IP whitelist).
+  - Implement device selection algorithm (geo, load, latency, random).
+  - Establish a tunnel to the selected device and relay data.
+  - Meter traffic and forward logs to Billing Service.
+- Implementation: Node.js streams or raw TCP sockets. For performance, this component may later be rewritten in Go/Rust. For now, Node's net and http modules can handle moderate load.
+
+2.4 Bandwidth Metering Service
+- Responsibilities:
+  - Receive traffic logs from Proxy Gateway (bytes sent/received per device per session).
+  - Store raw logs in MongoDB (TrafficLogs collection).
+  - Periodically aggregate logs to update user bandwidth totals and calculate earnings.
+  - Handle race conditions (atomic updates) using MongoDB transactions or Redis counters.
+- Implementation: Could be a separate service consuming from a queue (Bull/Kafka) to avoid blocking gateways.
+
+2.5 Billing & Wallet Service
+- Responsibilities:
+  - Manage user wallets (balance, pending earnings).
+  - Apply credit calculations based on traffic (e.g., $X per GB).
+  - Record transactions (earnings, withdrawals).
+  - Provide APIs for frontend to display balance and history.
+- Implementation: Simple CRUD on MongoDB with aggregation pipelines for summaries. Use MongoDB transactions for consistency.
+
+3. Database Design (MongoDB)
+-----------------------------
+We use MongoDB as the primary data store due to its flexibility with evolving schemas and good performance for document-oriented data.
+
+3.1 Collections and Schemas
+
+Users
+{
+  "_id": ObjectId,
+  "email": String (unique, indexed),
+  "passwordHash": String,
+  "fullName": String,
+  "role": "user" | "admin" | "business",
+  "wallet": {
+    "balance": Number,       // current earnings in cents
+    "pending": Number,       // earnings not yet finalized
+    "totalEarned": Number,
+    "updatedAt": Date
+  },
+  "apiKeys": [               // for business clients
+    { "key": String, "name": String, "createdAt": Date }
+  ],
+  "createdAt": Date,
+  "updatedAt": Date
+}
+
+Devices
+{
+  "_id": ObjectId,
+  "deviceId": String (unique, indexed),   // generated by client
+  "userId": ObjectId (indexed),
+  "name": String,                          // user-defined
+  "type": "mobile" | "desktop" | "router",
+  "ip": String,
+  "country": String,
+  "city": String,
+  "lat": Number,
+  "lon": Number,
+  "status": "online" | "offline" | "banned",
+  "lastSeen": Date,
+  "version": String,
+  "capabilities": {                         // e.g., bandwidth limit, supported protocols
+    "maxBandwidthKbps": Number,
+    "supportsHttp": Boolean,
+    "supportsHttps": Boolean,
+    "supportsSocks5": Boolean
+  },
+  "stats": {
+    "totalBytesSent": Number,
+    "totalBytesReceived": Number,
+    "totalSessions": Number
+  },
+  "createdAt": Date,
+  "updatedAt": Date
+}
+
+Sessions
+Tracks each proxy session through a device.
+{
+  "_id": ObjectId,
+  "deviceId": ObjectId (indexed),
+  "userId": ObjectId (indexed),
+  "clientIp": String,                        // business client IP
+  "targetHost": String,
+  "targetPort": Number,
+  "protocol": "http" | "https" | "socks5",
+  "bytesSent": Number,
+  "bytesReceived": Number,
+  "startTime": Date,
+  "endTime": Date,
+  "status": "active" | "completed" | "failed"
+}
+
+TrafficLogs
+Raw bandwidth usage records (per minute or per session chunk).
+{
+  "_id": ObjectId,
+  "deviceId": ObjectId (indexed),
+  "userId": ObjectId (indexed),
+  "sessionId": ObjectId (optional),
+  "timestamp": Date (indexed),
+  "bytesSent": Number,
+  "bytesReceived": Number,
+  "interval": 60  // seconds
+}
+
+Transactions
+Earnings and withdrawals.
+{
+  "_id": ObjectId,
+  "userId": ObjectId (indexed),
+  "type": "earning" | "withdrawal" | "bonus",
+  "amount": Number,          // in cents
+  "description": String,
+  "status": "pending" | "completed" | "failed",
+  "createdAt": Date,
+  "completedAt": Date
+}
+
+3.2 Indexing Strategy
+- Users: email (unique), role.
+- Devices: deviceId (unique), userId, status, country (for geo queries).
+- Sessions: deviceId, userId, startTime (for cleanup).
+- TrafficLogs: userId, deviceId, timestamp (compound for aggregation).
+- Transactions: userId, status, createdAt.
+
+Use TTL indexes on Sessions (to auto-delete old completed sessions) and TrafficLogs (after aggregation).
+
+4. Real-Time Communication Layer
+---------------------------------
+4.1 WebSocket / Socket.io Architecture
+- Device Manager exposes a WebSocket endpoint (e.g., wss://devices.example.com).
+- Each device connects and authenticates using its device token (sent as a query parameter or first message).
+- Upon successful auth, the device is registered in Redis (key: device:{deviceId} with connection metadata).
+- The WebSocket server maintains an in-memory map of deviceId -> socket for fast lookups.
+- Heartbeat: device sends ping every 30 seconds; server responds with pong. If no heartbeat for 90 seconds, device marked offline.
+
+4.2 Reverse Tunneling Implementation
+When Proxy Gateway needs to use a device:
+
+1. Gateway sends a request to Device Manager (via internal HTTP API) asking for a tunnel to device X.
+2. Device Manager looks up the socket for device X and sends a JSON message:
+   { "type": "tunnel_request", "tunnelId": "uuid", "targetHost": "example.com", "targetPort": 80 }
+3. Device receives the message, opens a TCP connection to the target, and responds with:
+   { "type": "tunnel_ready", "tunnelId": "uuid" }
+4. Device Manager relays this to Gateway, along with connection details (e.g., WebSocket can now be used as a duplex stream).
+5. Gateway then pipes data between the client connection and the device's WebSocket using a custom protocol (e.g., prefix each chunk with length or use WebSocket frames).
+
+Alternative: Use WebSocket subprotocols to send raw binary data directly. Gateway can attach to the device's WebSocket and send/receive raw TCP streams. This avoids an extra hop through Device Manager. However, this would require Gateway to have direct access to the device's WebSocket connection, which can be achieved by storing the socket in a shared registry (Redis) and having Gateway retrieve it. But WebSocket connections are not shareable across processes. Better to have Device Manager act as a relay or use a separate connection pool.
+
+Simpler approach: Device Manager maintains the WebSocket, and when a tunnel is needed, it creates a new stream (like a virtual channel) over the existing WebSocket using multiplexing (e.g., using stream library in Node or a simple message framing). Gateway then communicates with Device Manager via a persistent connection (e.g., another WebSocket or TCP) and Device Manager forwards to the device. This centralizes control but adds latency.
+
+For MVP, we can have Device Manager proxy the data, but for performance, a direct path may be needed later. We'll document both.
+
+5. Proxy Gateway Design
+------------------------
+5.1 Protocol Handling
+- HTTP: Listen on ports 80/443. For HTTP requests, forward as-is. For HTTPS CONNECT, establish tunnel.
+- SOCKS5: Implement SOCKS5 handshake (RFC 1928) with authentication if needed. Support CONNECT command.
+
+5.2 Request Lifecycle
+1. Client (business) connects to Gateway and sends a request (e.g., HTTP CONNECT to target:port).
+2. Gateway authenticates client (via API key in headers or SOCKS5 auth).
+3. Gateway selects a device based on policy:
+   - Filter by country (if client specifies).
+   - Prefer devices with low latency (ping measured periodically from Gateway to device).
+   - Exclude devices with high load (active sessions).
+   - Random selection among eligible devices.
+4. Gateway requests a tunnel from Device Manager (or directly via device's WebSocket if possible) with target host/port.
+5. Device establishes connection to target, and tunnel is ready.
+6. Gateway begins relaying data:
+   - Reads from client, writes to device; reads from device, writes to client.
+   - Counts bytes for metering.
+7. When client or device closes connection, session ends. Gateway logs final bytes to Billing Service.
+
+5.3 Device Selection Strategy
+Device Manager periodically pings devices to measure RTT. Store latency in Redis sorted sets per country. Gateway queries Redis for a set of candidate devices (e.g., top 10 lowest latency in requested country) and picks one randomly to distribute load. Also consider active session count (stored in Redis hash per device).
+
+6. Bandwidth Tracking
+----------------------
+6.1 How Traffic is Measured
+- For each session, Gateway maintains counters for bytes sent (to device) and received (from device).
+- At session end (or periodically every minute for long sessions), Gateway sends a log entry to Billing Service via HTTP or queue.
+- Log entry includes deviceId, userId, timestamp, bytesSent, bytesReceived, and optionally target domain.
+
+6.2 Log Storage and Aggregation
+- Raw logs stored in TrafficLogs collection.
+- A cron job (e.g., every hour) aggregates logs per user/device and updates Devices.stats and Users.wallet.balance.
+- Aggregation pipeline:
+  db.trafficLogs.aggregate([
+    { $match: { timestamp: { $gte: lastHour } } },
+    { $group: { _id: "$userId", totalBytes: { $sum: { $add: ["$bytesSent", "$bytesReceived"] } } } }
+  ])
+- Update user wallets atomically using findAndModify or transactions.
+- Mark aggregated logs as processed or delete them (if TTL index is used).
+
+7. Security & Abuse Prevention
+-------------------------------
+7.1 IP Whitelisting / Blacklisting
+- Business clients can be restricted to specific IPs (stored in user record).
+- Gateway checks client IP against whitelist (if enabled).
+- For device traffic, we maintain a global blacklist of malicious/torrent/illegal domains/IPs. Gateway can reject requests to these targets before tunneling.
+
+7.2 Rate Limiting
+- Per business client: limit requests per second, total bandwidth per day.
+- Per device: limit concurrent sessions, total bandwidth per hour (to prevent abuse).
+- Implemented via Redis counters and sliding window logs.
+
+7.3 Traffic Filtering
+- Gateway inspects HTTP requests (if not encrypted) and blocks certain categories (adult, gambling, etc.) based on domain blacklists.
+- For HTTPS, only domain (SNI) can be inspected during CONNECT. Block based on SNI.
+
+7.4 Fraud Detection Basics
+- Monitor devices for unusual traffic patterns (e.g., sudden high bandwidth, connections to many different target IPs).
+- Flag devices with high error rates or frequent disconnections.
+- Implement a trust score per device; low-score devices are less likely to be selected.
+- Use machine learning later.
+
+8. Scalability Design
+----------------------
+8.1 Horizontal Scaling
+- API Server: Stateless, can be scaled behind a load balancer (Nginx). Session data stored in Redis.
+- Device Manager: WebSocket connections are sticky. Use a load balancer with IP hash or implement a shared registry so that Gateway can find which instance holds a device. Redis can store mapping of deviceId to instance ID. When Gateway needs a device, it checks Redis and forwards request to the correct Device Manager instance via internal RPC (HTTP or gRPC).
+- Proxy Gateway: Stateless, can be scaled. Device selection uses Redis for global view. Each Gateway instance maintains its own connections to devices (if direct) or to Device Manager.
+
+8.2 Redis Usage
+- Device registry: device:{deviceId} hash with fields: instanceId, ip, country, latency, activeSessions, lastSeen.
+- Sorted sets per country: devices:country:{country} with score = latency.
+- Rate limiting counters.
+- Pub/sub for notifying Gateways of device status changes.
+
+8.3 Queue System (Bull / Kafka)
+- Decouple bandwidth logging from Gateway: Gateway publishes usage events to a queue; Billing Service consumes asynchronously.
+- Use for email notifications, payout processing.
+
+9. API Design (Express.js)
+---------------------------
+All endpoints prefixed with /api/v1. Authentication via JWT (Bearer token) for users, API key for business clients (in X-API-Key header).
+
+9.1 Auth Routes
+- POST /auth/register – create user.
+- POST /auth/login – return JWT.
+- POST /auth/refresh – refresh token.
+- POST /auth/logout – invalidate token.
+
+9.2 Device Routes (User)
+- GET /devices – list user's devices.
+- POST /devices/register – generate device token (returns token).
+- PUT /devices/:deviceId – update device info (name, etc.).
+- DELETE /devices/:deviceId – remove device.
+
+9.3 Admin Routes
+- GET /admin/users – list users.
+- PUT /admin/users/:userId/ban – ban user.
+- GET /admin/devices – list all devices with filters.
+- POST /admin/blacklist/domain – add domain to blacklist.
+- GET /admin/stats – system-wide metrics.
+
+9.4 Metrics Endpoints (Internal)
+- POST /metrics/traffic – receive bandwidth log from Gateway (authenticated via internal secret).
+- GET /metrics/device/:deviceId – get device usage.
+
+10. Folder Structure (Node.js Backend)
+---------------------------------------
+project/
+├── src/
+│   ├── controllers/          # route handlers (auth, device, admin, metrics)
+│   ├── services/             # business logic (auth, deviceManager, billing, proxy)
+│   ├── models/               # Mongoose models (User, Device, Session, etc.)
+│   ├── routes/               # Express route definitions
+│   ├── sockets/              # WebSocket handlers (device connections)
+│   ├── middleware/           # auth, rate limiting, error handling
+│   ├── utils/                # helpers, logger, redis client, queue
+│   ├── config/               # env variables, db connection
+│   └── app.js                # Express app init
+├── gateway/                  # separate service for proxy gateway (maybe different repo)
+│   ├── index.js              # entry point for gateway
+│   ├── protocols/            # http, socks5 handlers
+│   ├── deviceSelector.js
+│   └── metering.js
+├── device-manager/           # separate service for WebSocket server
+│   ├── server.js
+│   ├── connectionManager.js
+│   └── tunnelHandler.js
+├── billing-worker/           # queue consumer for aggregation
+│   └── index.js
+├── test/
+├── docker-compose.yml
+└── README.md
+
+11. Tech Stack Justification
+-----------------------------
+11.1 Why Node.js
+- Rapid development, large ecosystem, non-blocking I/O suitable for many concurrent connections.
+- Single language across API, device manager, and gateway simplifies team collaboration.
+- Good libraries for WebSocket (Socket.io, ws), HTTP, and SOCKS5 (socksv5).
+
+11.2 Where It May Become a Bottleneck
+- Proxy Gateway: Node's single-threaded event loop can be saturated with heavy traffic (many concurrent connections, large data transfers). CPU-intensive tasks like protocol parsing (SOCKS5) may block.
+- Device Manager: Handling thousands of WebSocket connections is fine, but broadcasting or multiplexing may become CPU-bound.
+
+11.3 Future Migration Plan
+- Rewrite Proxy Gateway in Go or Rust for better performance and lower memory footprint. Use a more efficient event loop (epoll/kqueue) and zero-copy.
+- Use a separate TCP proxy library (like tokio in Rust) to handle high throughput.
+- Keep API and device manager in Node.js as they are less performance-critical.
+
+12. MVP vs Production
+----------------------
+12.1 MVP Scope
+- User registration/login.
+- Device registration and WebSocket connection.
+- Simple HTTP proxy (no SOCKS5) with basic device selection (random).
+- Bandwidth tracking stored in MongoDB (per session).
+- Manual admin interface for monitoring.
+- No billing/payments (just show earnings).
+- Single instance of all services (no scaling).
+
+12.2 Production Optimizations (Post-MVP)
+- Add SOCKS5 support.
+- Implement device selection based on geo and latency.
+- Queue-based bandwidth aggregation.
+- Horizontal scaling with Redis and load balancers.
+- Advanced fraud detection and blacklisting.
+- Automated payouts (via PayPal, crypto).
+- Migrate Proxy Gateway to Go/Rust.
+- Add analytics dashboard for admins.
